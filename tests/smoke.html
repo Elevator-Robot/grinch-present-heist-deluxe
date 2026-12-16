@@ -1,0 +1,32 @@
+<!doctype html>
+<meta charset="utf-8">
+<body data-result="pending">
+<iframe id="game" src="../index.html"></iframe>
+<script>
+const frame = document.getElementById('game');
+function fail(message) {
+  document.body.dataset.result = 'fail';
+  document.body.append('FAIL: ' + message);
+}
+frame.onload = () => {
+  try {
+    const w = frame.contentWindow, d = frame.contentDocument;
+    if (typeof w.reset !== 'function') throw new Error('Game script did not load');
+    d.getElementById('mute').click();
+    d.getElementById('start').click();
+    if (!d.getElementById('overlay').classList.contains('hidden')) throw new Error('Start failed');
+    if (d.getElementById('score').textContent !== '0 / 9') throw new Error('Initial score');
+    w.eval('p.x = 480; p.y = 305');
+    w.dispatchEvent(new w.KeyboardEvent('keydown', {key: 'e'}));
+    if (d.getElementById('place').textContent !== 'Candy House') throw new Error('Enter house failed');
+    w.dispatchEvent(new w.KeyboardEvent('keyup', {key: 'e'}));
+    w.eval('p.x = 180; p.y = 180');
+    w.eval('update(0)');
+    if (d.getElementById('score').textContent !== '1 / 9') throw new Error('Collect failed');
+    w.dispatchEvent(new w.KeyboardEvent('keydown', {key: 'r'}));
+    if (d.getElementById('score').textContent !== '0 / 9') throw new Error('Restart failed');
+    document.body.dataset.result = 'pass';
+    document.body.append('PASS: start, enter, collect, restart');
+  } catch (error) { fail(error.message); }
+};
+</script>
