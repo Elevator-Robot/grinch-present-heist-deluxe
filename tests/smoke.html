@@ -4,29 +4,54 @@
 <iframe id="game" src="../index.html"></iframe>
 <script>
 const frame = document.getElementById('game');
-function fail(message) {
-  document.body.dataset.result = 'fail';
-  document.body.append('FAIL: ' + message);
-}
+function fail(message) { document.body.dataset.result = 'fail'; document.body.append('FAIL: ' + message); }
 frame.onload = () => {
   try {
     const w = frame.contentWindow, d = frame.contentDocument;
-    if (typeof w.reset !== 'function') throw new Error('Game script did not load');
-    d.getElementById('mute').click();
-    d.getElementById('start').click();
-    if (!d.getElementById('overlay').classList.contains('hidden')) throw new Error('Start failed');
-    if (d.getElementById('score').textContent !== '0 / 9') throw new Error('Initial score');
-    w.eval('p.x = 480; p.y = 305');
-    w.dispatchEvent(new w.KeyboardEvent('keydown', {key: 'e'}));
-    if (d.getElementById('place').textContent !== 'Candy House') throw new Error('Enter house failed');
-    w.dispatchEvent(new w.KeyboardEvent('keyup', {key: 'e'}));
-    w.eval('p.x = 180; p.y = 180');
-    w.eval('update(0)');
-    if (d.getElementById('score').textContent !== '1 / 9') throw new Error('Collect failed');
-    w.dispatchEvent(new w.KeyboardEvent('keydown', {key: 'r'}));
-    if (d.getElementById('score').textContent !== '0 / 9') throw new Error('Restart failed');
-    document.body.dataset.result = 'pass';
-    document.body.append('PASS: start, enter, collect, restart');
+    const check = (condition, message) => { if (!condition) throw new Error(message); };
+    const key = k => { w.dispatchEvent(new w.KeyboardEvent('keydown', {key:k})); w.dispatchEvent(new w.KeyboardEvent('keyup', {key:k})); };
+    check(typeof w.reset === 'function', 'Game script did not load');
+    check(d.querySelector('.eyebrow').textContent.includes('LANTERNFOLK'), 'People name missing');
+    d.getElementById('mute').click(); d.getElementById('start').click();
+    check(d.getElementById('opening').style.display === 'block', 'Opening did not start');
+    key('r'); check(!w.eval('playing'), 'Gameplay started during opening');
+    d.getElementById('skip-opening').click();
+    check(d.getElementById('opening').style.display === 'none' && w.eval('playing'), 'Skip failed');
+    check(d.getElementById('score').textContent === '0 / 9', 'Initial score');
+    check(w.eval('gifts.length===9 && [0,1,2].every(r=>gifts.filter(g=>g.r===r).length===3)'), 'Run has wrong loot count');
+    check(w.eval('giftSlots.every(([x,y])=>{const old=room;room=0;const ok=!blocked(x,y);room=old;return ok})'), 'A loot slot is blocked');
+    check(w.eval(`(()=>{p.x=480;p.y=500;inv=100;const dirs=[['w','back'],['d','right'],['s','front'],['a','left']];for(const [k,dir] of dirs){keys[k]=true;update(.1);keys[k]=false;if(p.dir!==dir||!p.moving)return false}const n=p.walk;update(.1);inv=0;return !p.moving&&p.walk===n&&guards.find(g=>g.r===-1).walk>0})()`), 'Directional movement / stride failed');
+    check(w.eval(`(()=>{const snap=(dir,walk,moving)=>{c.clearRect(0,0,W,H);p.x=480;p.y=500;p.dir=dir;p.walk=walk;p.moving=moving;grinch();return Array.from(c.getImageData(450,440,60,90).data).join(',')};const views=['front','back','left','right'].map(d=>snap(d,0,false));return new Set(views).size===4&&snap('right',Math.PI/2,true)!==views[3]})()`), 'Player views / animation failed');
+    check(w.eval(`(()=>{const snap=(angle,walk)=>{c.clearRect(0,0,W,H);guard({x:480,y:500,r:0,angle,walk});return Array.from(c.getImageData(450,440,60,90).data).join(',')};const views=[Math.PI/2,-Math.PI/2,Math.PI,0].map(a=>snap(a,0));return new Set(views).size===4&&snap(0,Math.PI/2)!==views[3]})()`), 'Guard views / animation failed');
+    check(w.eval(`(()=>{const area=n=>{score=n;c.clearRect(0,0,W,H);c.save();c.translate(480,500);giftSack(0,0);c.restore();const a=c.getImageData(440,440,80,90).data;let count=0;for(let i=3;i<a.length;i+=4)if(a[i])count++;return count};const sizes=[0,3,6,9].map(area);score=0;return sizes.every((v,i)=>i===0||v>sizes[i-1])})()`), 'Sack does not grow with loot');
+    check(w.eval(`(()=>{const snap=(dir,n)=>{score=n;c.clearRect(0,0,W,H);p.x=480;p.y=500;p.dir=dir;p.moving=false;grinch();return Array.from(c.getImageData(430,430,100,110).data).join(',')};const ok=['front','back','left','right'].every(d=>snap(d,0)!==snap(d,9));score=0;return ok})()`), 'Sack is not visible across views');
+    const labels = w.eval("(()=>{const seen=[], old=c.fillText; c.fillText=(t)=>seen.push(t); house(houses[1],1); sleigh(); room=1; interior(); room=-1; c.fillText=old; return seen;})()");
+    check(labels.length===0, 'Persistent in-world labels remain');
+    const windowBefore = w.eval("render(); Array.from(c.getImageData(512,236,1,1).data).join(',')");
+    w.eval('p.x=480; p.y=550'); key('e');
+    check(w.eval('playing && score===0'), 'Escaped before 3 gifts');
+    w.eval('p.x=480; p.y=305'); key('e');
+    check(d.getElementById('place').textContent === 'Candy House', 'Enter house failed');
+    for (let i=0;i<3;i++) w.eval('p.x=gifts.find(g=>g.r===room&&!g.taken).x; p.y=gifts.find(g=>g.r===room&&!g.taken).y; update(0)');
+    check(d.getElementById('score').textContent === '3 / 9', 'Collect failed');
+    check(w.eval('choiceOpen && cleared[1] && guards.every(g=>Math.abs(g.speed-g.baseSpeed*1.1)<0.001)'), 'Clear / heat failed');
+    check(d.querySelectorAll('.choice-options button').length===3 && w.eval('new Set(offered.map(p=>p.id)).size===3'), 'Perk choices failed');
+    const beforePerk = w.eval('JSON.stringify([perks,maxLives])');
+    key('1'); check(w.eval('!choiceOpen') && w.eval('JSON.stringify([perks,maxLives])')!==beforePerk, 'Perk selection failed');
+    w.eval('p.x=480; p.y=520; keys.d=true; dashCd=0; startDash(); update(.1); keys.d=false');
+    check(w.eval('p.x>500 && dashCd>0'), 'Dash failed');
+    const cd = w.eval('dashCd'); w.eval('startDash()'); check(w.eval('dashCd')===cd, 'Dash cooldown failed');
+    w.eval('p.x=480; p.y=520'); key('e');
+    const windowAfter = w.eval("render(); Array.from(c.getImageData(512,236,1,1).data).join(',')");
+    check(windowBefore!==windowAfter, 'House gift cue did not update');
+    w.eval('p.x=480; p.y=550'); key('e');
+    check(w.eval('!playing') && d.getElementById('headline').textContent.includes('getaway'), 'Extraction failed');
+    key('r');
+    check(w.eval('playing && score===0 && lives===3 && maxLives===3 && cleared.every(x=>!x) && dashCd===0'), 'Fresh run reset failed');
+    w.eval('inv=0; lives=1; caught()');
+    check(w.eval('!playing && lives===0'), 'Permadeath failed');
+    key('r'); check(w.eval('playing && score===0 && lives===3'), 'Restart after loss failed');
+    document.body.dataset.result='pass'; document.body.append('PASS: intro, movement, directional models, run, perks, dash, extraction, loss and restart');
   } catch (error) { fail(error.message); }
 };
 </script>
