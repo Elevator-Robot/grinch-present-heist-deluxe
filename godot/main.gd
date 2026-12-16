@@ -53,6 +53,12 @@ var boat_riding = false
 const HOUSE_X = [200, 480, 760]
 const HOUSE_NAMES = ["Joy House", "Candy House", "Star House"]
 const SLOTS = [Vector2(80, 280), Vector2(125, 280), Vector2(170, 280)]
+const CHASE_THRESHOLD = 0.6
+# The 3D sight check uses the same floor footprints as movement.
+var living_room_solids: Array[Rect2] = [
+	Rect2(360, 295, 240, 50).grow(8), Rect2(85, 380, 120, 30).grow(8), Rect2(106, 235, 40, 30).grow(10)
+]
+var bedroom_solids: Array[Rect2] = [Rect2(98, 210, 190, 140).grow(8), Rect2(730, 230, 140, 75).grow(8)]
 const ROUTES = [[Vector2(250,200), Vector2(650,200), Vector2(800,375), Vector2(620,455), Vector2(250,455)], [Vector2(280,180), Vector2(700,180), Vector2(700,450), Vector2(280,450)], [Vector2(230,190), Vector2(300,190), Vector2(300,450), Vector2(650,450), Vector2(800,350), Vector2(800,190)]]
 const PERKS = ["Quick Boots", "Soft Steps", "Warm Heart", "Snow Spring", "Long Leap", "Light Fingers"]
 const DESCS = ["Move 18% faster", "Sneaking shrinks alert range", "Gain a heart and raise the maximum", "Dash recharges 28% faster", "Dash travels farther", "Pick up presents from farther away"]
@@ -262,6 +268,14 @@ func topple_snowman():
 		particles.append({"pos": Vector2(849, 510), "vel": direction * randf_range(40.0, 90.0) + Vector2(0, -35), "life": 0.6, "room": -1, "color": Color("#eefaff")})
 	Input.start_joy_vibration(0, 0.45, 0.8, 0.2)
 	say("Snowman: disassembled!"); mischief_noise(Vector2(849, 510))
+
+# The 3D village extends past the edges of the original screen.
+func at_escape():
+	return player.x > 850.0 and player.y > 500.0
+
+func outdoor_bounds() -> Rect2:
+	return Rect2(20, 215, 920, 350)
+
 func interact():
 	if car_driving or boat_riding:
 		say("Park and get out first."); return
@@ -269,7 +283,7 @@ func interact():
 		for i in range(3):
 			if player.distance_to(Vector2(HOUSE_X[i], 305)) < 65.0:
 				move_chasers(i, Vector2(480, 575)); room = i; player = Vector2(480, 520); inv = 1.0; say("Search the house. Hold Shift to sneak."); return
-		if player.x > 850.0 and player.y > 500.0:
+		if at_escape():
 			if score >= 3:
 				state = "won"
 			else:
@@ -303,9 +317,21 @@ func blocked(p, is_guard = false):
 		if car_driving and not is_guard:
 			return Rect2(405, 495, 150, 90).has_point(p) or Rect2(790, 450, 100, 100).has_point(p) or Rect2(55, 360, 70, 70).has_point(p) or Rect2(835, 360, 70, 70).has_point(p)
 		return false
-	if area > 0:
-		return Rect2(98, 210, 190, 140).grow(8).has_point(p) or Rect2(730, 230, 140, 75).grow(8).has_point(p)
-	return Rect2(360, 295, 240, 50).grow(8).has_point(p) or Rect2(85, 380, 120, 30).grow(8).has_point(p) or Rect2(106, 235, 40, 30).grow(10).has_point(p)
+	for solid in indoor_solids():
+		if solid.has_point(p):
+			return true
+	return false
+
+func indoor_solids() -> Array[Rect2]:
+	return bedroom_solids if area > 0 else living_room_solids
+
+func sight_range(sneaking: bool) -> float:
+	return 75.0 * stealth if sneaking else 145.0
+
+func has_clear_sight(_origin: Vector2, _target: Vector2) -> bool:
+	# The original 2D patrols only check distance and facing.
+	return true
+
 func activity_sites():
 	if room < 0:
 		return [[Vector2(192, 360), Vector2(200, 300)], [Vector2(480, 360), Vector2(480, 300)], [Vector2(768, 360), Vector2(760, 300)], [Vector2(390, 480), Vector2(480, 550)], [Vector2(560, 456), Vector2(700, 520)], [Vector2(150, 456), Vector2(90, 380)], [Vector2(840, 480), Vector2(850, 540)]]
@@ -432,8 +458,9 @@ func _process(delta):
 		dir = last_dir; speed = 340.0 * speed_bonus; dash_time = maxf(0.0, dash_time - delta)
 	elif dir.length() > 0.0:
 		last_dir = dir
-	var next_x = clampf(player.x + dir.x * speed * delta, 20.0 if room < 0 else 42.0, 940.0 if room < 0 else 918.0)
-	var next_y = clampf(player.y + dir.y * speed * delta, 215.0 if room < 0 else 90.0, 565.0 if room < 0 else 555.0)
+	var bounds = outdoor_bounds() if room < 0 else Rect2(42, 90, 876, 465)
+	var next_x = clampf(player.x + dir.x * speed * delta, bounds.position.x, bounds.end.x)
+	var next_y = clampf(player.y + dir.y * speed * delta, bounds.position.y, bounds.end.y)
 	if not blocked(Vector2(next_x, player.y)):
 		player.x = next_x
 	if not blocked(Vector2(player.x, next_y)):
@@ -478,12 +505,8 @@ func _process(delta):
 					if v.length_squared() > 0.0001 and (blocked(g.pos, true) or not blocked(g.pos + v, true)):
 						g.pos += v; break
 			continue
-		var to_player = player - g.pos
-		var alert_range = 75.0 * stealth if sneaking else 145.0
 		if g.alert > 0.0:
 			g.listen = 0.0
-			if inv <= 0.0 and to_player.length() < alert_range and to_player.length_squared() > 1.0:
-				g.angle = to_player.angle()
 		elif g.listen > 0.0:
 			g.listen = maxf(0.0, g.listen - delta)
 			var toward: Vector2 = g.noise - g.pos
@@ -491,14 +514,17 @@ func _process(delta):
 				g.angle = toward.angle()
 		else:
 			activity_step(g, delta, heat)
-		to_player = player - g.pos
+		var to_player: Vector2 = player - g.pos
+		var alert_range := sight_range(sneaking)
 		var angle_delta = absf(wrapf(to_player.angle() - g.angle, -PI, PI))
-		var seen = inv <= 0.0 and ((g.alert > 0.0 and to_player.length() < alert_range) or (angle_delta < 0.48 and to_player.dot(Vector2.from_angle(g.angle)) < alert_range * cos(0.48) / cos(angle_delta)))
+		var tracking = g.alert > 0.0 and to_player.length() < alert_range
+		var in_view = angle_delta < 0.48 and to_player.dot(Vector2.from_angle(g.angle)) < alert_range * cos(0.48) / cos(angle_delta)
+		var seen = inv <= 0.0 and (tracking or in_view) and has_clear_sight(g.pos, player)
 		if seen and to_player.length_squared() > 1.0:
 			g.angle = to_player.angle()
 			g.listen = 0.0
 		g.alert = 1.0 if inv <= 0.0 and to_player.length() < 24.0 else clampf(g.alert + (delta if seen else -delta * 1.5), 0.0, 1.0)
-		if g.alert > 0.6 and inv <= 0.0:
+		if g.alert > CHASE_THRESHOLD and inv <= 0.0:
 			for other in guards:
 				if other.room == room and other.area == area:
 					other.chasing = true; other.listen = 0.0
@@ -535,11 +561,11 @@ func prompt():
 		if outdoor_extras_enabled and not bench_flipped and Rect2(420, 500, 110, 70).has_point(player):
 			return "F FLIP BENCH"
 		if not snowman_down and player.distance_to(Vector2(849, 510)) < 65.0:
-			return "F TOPPLE SNOWMAN  |  E ESCAPE" if player.x > 850.0 and player.y > 500.0 else "F TOPPLE SNOWMAN"
+			return "F TOPPLE SNOWMAN  |  E ESCAPE" if at_escape() else "F TOPPLE SNOWMAN"
 		for i in range(3):
 			if player.distance_to(Vector2(HOUSE_X[i], 305)) < 65.0:
 				return "E  SNEAK INSIDE"
-		if player.x > 850.0 and player.y > 500.0:
+		if at_escape():
 			return "E  ESCAPE" if score >= 3 else "NEED 3 PRESENTS"
 	elif area > 0:
 		if player.y > 490.0 and abs(player.x - 480.0) < 75.0:

@@ -1,391 +1,474 @@
 extends "res://main.gd"
-# A parallel 3D presentation over the original game simulation.
-var viewport3d: SubViewport
-var stage3d: Node3D
-var people3d: Node3D
-var hero3d: Node3D
-var resident_models: Array = []
-var stage_key = ""
+## 3D presentation and the outdoor extension of the shared heist simulation.
+
+const Puppet = preload("res://puppet.gd")
+const Village = preload("res://village.gd")
+const BEDROOM_SCALE = Vector3(0.65, 1, 0.65)
+const SIGHT_MULTIPLIER = 2.25
+var interiors := preload("res://interiors.gd").new()
+var village := Village.new()
+var viewport3d := SubViewport.new()
+var stage3d := Node3D.new()
+var camera := Camera3D.new()
+var hero3d := Puppet.new()
+var resident_models: Array[Node3D] = []
+var room_key := ""
+var previous_area := Vector2i(-1, 0)
+var previous_player := Vector2.ZERO
+var weather_time := 0.0
+var panel := StyleBoxFlat.new()
+var camera_target := Vector3.ZERO
+var materials := {}
+var lighting := Environment.new()
+var sun := DirectionalLight3D.new()
+var bells := [false, false, false]
+
 func _ready():
     outdoor_extras_enabled = false
-    super._ready()
-    var container = SubViewportContainer.new()
+    panel.bg_color = Color("#172542ed")
+    panel.set_corner_radius_all(13)
+    panel.set_border_width_all(2)
+    panel.border_color = Color("#f7d698")
+    panel.shadow_color = Color("#10223c42")
+    panel.shadow_size = 3
+    panel.shadow_offset = Vector2(0, 3)
+    # No sprite imports are needed for this scene.
+    reset_run()
+    state = "intro"
+    var container := SubViewportContainer.new()
     container.size = Vector2(960, 600)
     container.stretch = true
     container.mouse_filter = Control.MOUSE_FILTER_IGNORE
     container.show_behind_parent = true
     add_child(container)
-    viewport3d = SubViewport.new()
     viewport3d.size = Vector2i(960, 600)
     viewport3d.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+    if RenderingServer.get_video_adapter_name().begins_with("llvmpipe"):
+        RenderingServer.directional_shadow_atlas_set_size(1024, true)
+    else:
+        viewport3d.msaa_3d = Viewport.MSAA_2X
     container.add_child(viewport3d)
-    var world = Node3D.new()
+    var world := Node3D.new()
     viewport3d.add_child(world)
-    var env = WorldEnvironment.new()
-    var sky = Environment.new()
-    sky.background_mode = Environment.BG_COLOR
-    sky.background_color = Color("#a8c9d9")
-    sky.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
-    sky.ambient_light_color = Color("#d8e6ed")
-    sky.ambient_light_energy = 0.35
-    env.environment = sky
+    var env := WorldEnvironment.new()
+    lighting.background_mode = Environment.BG_COLOR
+    lighting.background_color = Color("#37304b")
+    lighting.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
+    lighting.ambient_light_energy = 0.42
+    env.environment = lighting
     world.add_child(env)
-    var sun = DirectionalLight3D.new()
-    sun.rotation_degrees = Vector3(-48, -25, 0)
-    sun.light_energy = 0.55
+    sun.rotation_degrees = Vector3(-52, -32, 0)
+    sun.light_color = Color("#fff0d9")
+    sun.light_energy = 0.38
     sun.shadow_enabled = true
+    sun.directional_shadow_max_distance = 23
+    sun.directional_shadow_mode = DirectionalLight3D.SHADOW_ORTHOGONAL
     world.add_child(sun)
-    var camera = Camera3D.new()
     camera.projection = Camera3D.PROJECTION_ORTHOGONAL
-    camera.size = 7.2
-    camera.position = Vector3(0, 8, 10)
+    lighting.fog_light_color = Color("#ffbbac")
+    lighting.fog_light_energy = 0.85
+    lighting.fog_mode = Environment.FOG_MODE_DEPTH
+    lighting.fog_depth_begin = 12
+    lighting.fog_depth_end = 29
+    lighting.fog_density = 0.58
+    camera.far = 38
+    camera.rotation_degrees.x = -41
     world.add_child(camera)
-    camera.look_at(Vector3(0, 0, 0), Vector3.UP)
     camera.current = true
-    stage3d = Node3D.new()
+    world.add_child(village)
+    village.build(self)
     world.add_child(stage3d)
-    people3d = Node3D.new()
-    world.add_child(people3d)
-    hero3d = make_person(true, 0)
-    people3d.add_child(hero3d)
-    for i in range(guards.size()):
-        var model = make_person(false, guards[i].role)
+    hero3d.setup(true, 0)
+    world.add_child(hero3d)
+    for g in guards:
+        var model := Puppet.new()
+        model.setup(false, g.role)
         resident_models.append(model)
-        people3d.add_child(model)
-    rebuild_stage()
+        world.add_child(model)
+    _sync_view(0.0, true)
+
+func reset_run():
+    super.reset_run()
+    hero3d.prank_time = 0.0
+    bells.fill(false)
+    say("Find 3 gifts, then escape at the red sleigh.")
+    if village.is_inside_tree():
+        village.reset()
+
+func outdoor_bounds() -> Rect2:
+    return Village.BOUNDS
+
+func at_escape():
+    # Keep the old exit corner reachable, without making the entire southeast an exit.
+    return Rect2(Village.SLEIGH - Vector2(115, 122), Vector2(205, 135)).has_point(player)
+
+func blocked(p, is_guard = false):
+    if room >= 0:
+        return super.blocked(p, is_guard)
+    return village.blocked(p)
+
+func sight_range(sneaking: bool) -> float:
+    return super.sight_range(sneaking) * SIGHT_MULTIPLIER
+
+func has_clear_sight(origin: Vector2, target: Vector2) -> bool:
+    if room < 0 and village.round_cover(origin, target):
+        return false
+    var solids := village.solids if room < 0 else indoor_solids()
+    var span := Rect2(origin, target - origin).abs()
+    # Elevate the floor rectangles into boxes for an exact segment test.
+    # Use simulation coordinates even in the visually scaled bedrooms.
+    var start := Vector3(origin.x, 0, origin.y)
+    var end := Vector3(target.x, 0, target.y)
+    for solid in solids:
+        if not span.intersects(solid, true):
+            continue
+        var box3d := AABB(Vector3(solid.position.x, -1, solid.position.y),
+            Vector3(solid.size.x, 2, solid.size.y))
+        if box3d.intersects_segment(start, end) != null:
+            return false
+    return true
+
+func prompt():
+    var primary: String = super.prompt()
+    if room >= 0 or primary.begins_with("F"):
+        return primary
+    if village.near_bell(player, bells) >= 0:
+        return "F   Ring bell   •   Recharge dash"
+    var prank := village.mischief.hint(player)
+    if prank.is_empty():
+        return primary
+    return prank if primary.is_empty() else primary + "   •   " + prank
+
+func topple_snowman():
+    # Preserve the existing F actions and their priority over nearby scenery.
+    var primary: String = super.prompt()
+    if room >= 0 or primary.begins_with("F"):
+        if primary.begins_with("F"):
+            hero3d.prank()
+        super.topple_snowman()
+        return
+    var index := village.near_bell(player, bells)
+    if index < 0:
+        village.mischief.trigger(self)
+        return
+    hero3d.prank()
+    bells[index] = true
+    dash_cd = 0.0
+    var at: Vector2 = Village.BELLS[index]
+    poof(at)
+    mischief_noise(at)
+    village.ring(index)
+    say("Bell %d of 3! Dash ready." % bells.count(true))
+
 func mat(hex: String) -> StandardMaterial3D:
-    var m = StandardMaterial3D.new()
-    m.albedo_color = Color(hex)
-    m.roughness = 0.9
-    return m
-func box(parent: Node3D, pos: Vector3, dims: Vector3, color: String) -> MeshInstance3D:
-    var instance = MeshInstance3D.new()
-    var mesh = BoxMesh.new()
-    mesh.size = dims
+    if not materials.has(hex):
+        var m := StandardMaterial3D.new()
+        m.albedo_color = Color(hex)
+        m.roughness = 0.9
+        materials[hex] = m
+    return materials[hex]
+
+func _part(parent: Node3D, pos: Vector3, mesh: Mesh, color: String) -> MeshInstance3D:
+    var instance := MeshInstance3D.new()
     instance.mesh = mesh
     instance.material_override = mat(color)
     parent.add_child(instance)
     instance.position = pos
     return instance
+
+func box(parent: Node3D, pos: Vector3, dims: Vector3, color: String) -> MeshInstance3D:
+    var mesh := BoxMesh.new()
+    mesh.size = dims
+    return _part(parent, pos, mesh, color)
+
 func ball(parent: Node3D, pos: Vector3, radius: float, color: String, stretch: Vector3 = Vector3.ONE) -> MeshInstance3D:
-    var instance = MeshInstance3D.new()
-    var mesh = SphereMesh.new()
+    var mesh := SphereMesh.new()
+    mesh.radial_segments = 12
+    mesh.rings = 6
     mesh.radius = radius
     mesh.height = radius * 2.0
-    instance.mesh = mesh
-    instance.material_override = mat(color)
-    parent.add_child(instance)
-    instance.position = pos
+    var instance := _part(parent, pos, mesh, color)
     instance.scale = stretch
     return instance
+
 func cone(parent: Node3D, pos: Vector3, radius: float, height: float, color: String) -> MeshInstance3D:
-    var instance = MeshInstance3D.new()
-    var mesh = CylinderMesh.new()
+    var mesh := CylinderMesh.new()
+    mesh.radial_segments = 16
     mesh.top_radius = 0.0
     mesh.bottom_radius = radius
     mesh.height = height
-    instance.mesh = mesh
-    instance.material_override = mat(color)
-    parent.add_child(instance)
-    instance.position = pos
-    return instance
+    return _part(parent, pos, mesh, color)
+
 func world_pos(p: Vector2) -> Vector3:
     return Vector3((p.x - 480.0) / 100.0, 0, (p.y - 300.0) / 100.0)
+
 func display_pos(p: Vector2) -> Vector3:
-    var v = world_pos(p)
-    if room >= 0 and area > 0:
-        v.x *= 0.65
-        v.z *= 0.65
-    return v
-func make_person(is_hero: bool, role: int) -> Node3D:
-    var person = Node3D.new()
-    var skin = "#8ec872" if is_hero else "#eab594"
-    var coat = "#b83445" if is_hero else ["#bd665d", "#5473a0", "#8e6a9d"][role]
-    var dark = "#363341"
-    var cream = "#f7f2dd"
-    # Rounded coat and head give the characters a soft, toy-like silhouette.
-    ball(person, Vector3(0, 0.34, 0), 0.17, coat, Vector3(1, 1.3, 0.8))
-    ball(person, Vector3(0, 0.61, 0), 0.16, skin, Vector3(1, 1, 0.9))
-    for side in [-1, 1]:
-        ball(person, Vector3(side * 0.15, 0.60, 0), 0.04, skin)
-        ball(person, Vector3(side * 0.055, 0.62, 0.139), 0.030, "#f4e4a0" if is_hero else cream, Vector3(0.75, 1, 0.44))
-        ball(person, Vector3(side * 0.055, 0.62, 0.154), 0.014, dark)
-        var brow = box(person, Vector3(side * 0.055, 0.665, 0.140), Vector3(0.062, 0.012, 0.018), "#426447" if is_hero else "#6b493d")
-        brow.rotation.z = side * 0.18 if is_hero else -side * 0.08
-        var leg = Node3D.new()
-        leg.name = "LeftLeg" if side == -1 else "RightLeg"
-        person.add_child(leg)
-        leg.position = Vector3(side * 0.09, 0.23, 0)
-        box(leg, Vector3(0, -0.085, 0), Vector3(0.105, 0.17, 0.12), dark)
-        ball(leg, Vector3(0, -0.18, 0.035), 0.07, "#292b35", Vector3(0.85, 0.55, 1.2))
-        var arm = Node3D.new()
-        arm.name = "LeftArm" if side == -1 else "RightArm"
-        person.add_child(arm)
-        arm.position = Vector3(side * 0.18, 0.43, 0)
-        ball(arm, Vector3(side * 0.025, -0.065, 0), 0.065, coat, Vector3(1, 1.55, 1))
-        if is_hero:
-            ball(arm, Vector3(side * 0.025, -0.14, 0), 0.063, cream, Vector3(1, 0.4, 1))
-        ball(arm, Vector3(side * 0.025, -0.17, 0), 0.052, skin)
-    ball(person, Vector3(0, 0.575, 0.15), 0.030, skin)
-    if is_hero:
-        # Santa disguise: fur trim, buckle and a crooked cap.
-        ball(person, Vector3(0, 0.46, 0), 0.17, cream, Vector3(1, 0.18, 0.8))
-        box(person, Vector3(0, 0.31, 0.135), Vector3(0.31, 0.055, 0.035), "#39323a")
-        box(person, Vector3(0, 0.31, 0.158), Vector3(0.072, 0.068, 0.018), "#dfb75e")
-        box(person, Vector3(0, 0.31, 0.169), Vector3(0.038, 0.035, 0.008), "#39323a")
-        ball(person, Vector3(0, 0.22, 0), 0.168, cream, Vector3(1, 0.14, 0.8))
-        ball(person, Vector3(0, 0.73, 0), 0.16, cream, Vector3(1.05, 0.18, 0.94))
-        var cap = cone(person, Vector3(0.015, 0.84, 0), 0.15, 0.23, "#b83445")
-        cap.rotation.z = -0.20
-        ball(person, Vector3(0.045, 0.96, 0), 0.045, cream)
-    else:
-        var hair = ["#4a3941", "#735443", "#594149"][role]
-        ball(person, Vector3(0, 0.715, -0.035), 0.16, hair, Vector3(1, 0.48, 0.9))
-        ball(person, Vector3(-0.10, 0.68, -0.07), 0.09, hair, Vector3(0.7, 1.2, 0.7))
-        ball(person, Vector3(0, 0.46, 0), 0.16, "#eddbb4", Vector3(1.05, 0.16, 0.85))
-        box(person, Vector3(0.08, 0.39, 0.12), Vector3(0.065, 0.14, 0.035), "#eddbb4")
-        for y in [0.29, 0.36]:
-            ball(person, Vector3(-0.03, y, 0.14), 0.015, "#f3d38b")
-    if not is_hero and role == 1:
-        person.scale = Vector3.ONE * 0.8
-    return person
-var car_model: Node3D
-var boat_model: Node3D
-func pine(parent: Node3D, p: Vector2, s: float = 1.0):
-    var tree = Node3D.new()
-    parent.add_child(tree)
-    tree.position = world_pos(p)
-    if room < 0 and pines_shaken[0 if p.x < 480 else 1]:
-        tree.rotation.z = 0.16
-    if room >= 0 and area == 0 and tree_messed[room]:
-        tree.rotation.z = -0.18
-    tree.scale = Vector3.ONE * s
-    box(tree, Vector3(0, 0.23, 0), Vector3(0.18, 0.46, 0.18), "#745044")
-    cone(tree, Vector3(0, 0.64, 0), 0.54, 0.85, "#315e4d")
-    cone(tree, Vector3(0, 1.04, 0), 0.43, 0.75, "#3d765b")
-    cone(tree, Vector3(0, 1.38, 0), 0.30, 0.65, "#4c8464")
-    cone(tree, Vector3(0, 1.55, 0), 0.18, 0.28, "#bed6d7")
-func house(x: float, index: int):
-    var h = Node3D.new()
-    stage3d.add_child(h)
-    h.position = Vector3((x - 480) / 100, 0, -1.05)
-    var colors = ["#d5a36c", "#d2a778", "#c99171"]
-    box(h, Vector3(0, 0.75, 0), Vector3(1.65, 1.50, 1.5), colors[index])
-    # Fine siding and trim add scale without changing the playable footprint.
-    var seams = ["#bf8959", "#b98d60", "#b47d69"]
-    for row in range(8):
-        box(h, Vector3(0, 0.17 + row * 0.16, 0.755), Vector3(1.61, 0.012, 0.012), seams[index])
-    for side in [-1, 1]:
-        box(h, Vector3(side * 0.79, 0.68, 0.76), Vector3(0.045, 1.30, 0.02), "#e5bc90")
-    box(h, Vector3(0, 0.09, 0.76), Vector3(1.64, 0.12, 0.03), "#956e58")
-    var roof_l = box(h, Vector3(-0.42, 1.64, 0), Vector3(1.03, 0.16, 1.78), "#9bbac5")
-    roof_l.rotation.z = deg_to_rad(26)
-    var roof_r = box(h, Vector3(0.42, 1.64, 0), Vector3(1.03, 0.16, 1.78), "#9bbac5")
-    roof_r.rotation.z = deg_to_rad(-26)
-    box(h, Vector3(0, 0.45, 0.76), Vector3(0.42, 0.90, 0.06), "#704b3d")
-    for y in [0.26, 0.61]:
-        box(h, Vector3(0, y, 0.797), Vector3(0.27, 0.22, 0.012), "#86594a")
-    ball(h, Vector3(0.14, 0.44, 0.81), 0.025, "#f5d878")
-    for side in [-1, 1]:
-        box(h, Vector3(side * 0.53, 0.76, 0.76), Vector3(0.35, 0.36, 0.06), "#704b3d")
-        box(h, Vector3(side * 0.53, 0.76, 0.80), Vector3(0.27, 0.28, 0.02), "#f6d985")
-        box(h, Vector3(side * 0.53, 0.76, 0.82), Vector3(0.035, 0.29, 0.02), "#79533e")
-        box(h, Vector3(side * 0.53, 0.76, 0.83), Vector3(0.27, 0.025, 0.02), "#79533e")
-        box(h, Vector3(side * 0.53, 0.56, 0.82), Vector3(0.39, 0.045, 0.10), "#e7c5a1")
-func present(p: Vector2, color: String):
-    var root = Node3D.new()
-    stage3d.add_child(root)
-    root.position = world_pos(p)
-    box(root, Vector3(0, 0.17, 0), Vector3(0.34, 0.34, 0.34), color)
-    box(root, Vector3(0, 0.35, 0), Vector3(0.37, 0.055, 0.37), color)
-    box(root, Vector3(0, 0.20, 0), Vector3(0.06, 0.36, 0.38), "#f9e6a9")
-    box(root, Vector3(0, 0.38, 0), Vector3(0.38, 0.04, 0.06), "#f9e6a9")
-func rebuild_stage():
-    for c in stage3d.get_children():
-        c.free()
-    stage3d.scale = Vector3(0.65, 1, 0.65) if room >= 0 and area > 0 else Vector3.ONE
-    car_model = null
-    boat_model = null
-    stage_key = str(room, ":", area, ":", gifts, ":", snowman_down, bench_flipped, lamps_down, table_flipped, couch_messed, tree_messed, pines_shaken, bedroom_messed, bed_messed, kid_dresser_messed)
-    if room < 0:
-        build_village()
-    else:
-        build_interior()
-    decorate_stage()
-func build_village():
-    box(stage3d, Vector3(0, -0.12, 0), Vector3(24, 0.24, 24), "#afc6cf")
-    for i in range(3):
-        house(HOUSE_X[i], i)
-    pine(stage3d, Vector2(65, 300), 0.9)
-    pine(stage3d, Vector2(895, 300), 0.9)
-    for i in range(2):
-        var lamp = Node3D.new()
-        stage3d.add_child(lamp)
-        lamp.position = world_pos(Vector2([89, 871][i], 383))
-        if lamps_down[i]:
-            lamp.rotation.z = 1.4
-        box(lamp, Vector3(0, 0.35, 0), Vector3(0.08, 0.7, 0.08), "#343c49")
-        box(lamp, Vector3(0, 0.75, 0), Vector3(0.22, 0.22, 0.22), "#f8d680")
-        cone(lamp, Vector3(0, 0.93, 0), 0.18, 0.16, "#44434a")
-    var snowman = Node3D.new()
-    stage3d.add_child(snowman)
-    snowman.position = world_pos(Vector2(849, 510))
-    if snowman_down:
-        snowman.rotation.z = 1.5
-    ball(snowman, Vector3(0, 0.24, 0), 0.26, "#c7d9de")
-    ball(snowman, Vector3(0, 0.58, 0), 0.18, "#c7d9de")
-    box(snowman, Vector3(0, 0.78, 0), Vector3(0.27, 0.07, 0.27), "#35394b")
-    box(snowman, Vector3(0, 0.87, 0), Vector3(0.18, 0.16, 0.18), "#35394b")
-    ball(snowman, Vector3(0, 0.58, 0.18), 0.04, "#de844d")
-func build_interior():
-    box(stage3d, Vector3(0, -0.10, 0.45), Vector3(9.6, 0.20, 5.1), "#c89b6a")
-    box(stage3d, Vector3(0, 0.7, -2.1), Vector3(9.6, 1.4, 0.12), "#795b62" if area > 0 else "#8a645f")
-    box(stage3d, Vector3(0, 0.02, 2.55), Vector3(1.0, 0.04, 0.5), "#a83f46")
-    if area == 0:
-        for i in range(2):
-            var x = [-1.2, 2.4][i]
-            box(stage3d, Vector3(x, 0.62, -2.00), Vector3(0.68, 1.24, 0.08), "#654a46")
-            box(stage3d, Vector3(x, 0.66, -1.94), Vector3(0.48, 0.86, 0.05), "#609e9d" if i == 0 else "#a785ad")
-            ball(stage3d, Vector3(x + 0.20, 0.50, -1.90), 0.035, "#f4d68b")
-        box(stage3d, Vector3(0, 0.025, 0.10), Vector3(3.60, 0.05, 1.80), "#b94750")
-        var sofa = Node3D.new()
-        stage3d.add_child(sofa)
-        sofa.position = world_pos(Vector2(480, 315))
-        if couch_messed[room]:
-            sofa.rotation.y = 0.16
-        # Keep the visible furniture within the original collision footprint.
-        box(sofa, Vector3(0, 0.25, 0), Vector3(2.20, 0.34, 0.32), "#6a9867")
-        box(sofa, Vector3(0, 0.49, -0.11), Vector3(2.20, 0.30, 0.10), "#517b55")
-        for x in [-0.99, 0.99]:
-            box(sofa, Vector3(x, 0.38, 0), Vector3(0.18, 0.22, 0.32), "#587f59")
-        for x in [-0.59, 0.0, 0.59]:
-            box(sofa, Vector3(x, 0.435, 0.025), Vector3(0.56, 0.035, 0.24), "#80a978")
-        var table = Node3D.new()
-        stage3d.add_child(table)
-        table.position = world_pos(Vector2(145, 400))
-        if table_flipped[room]:
-            table.rotation.z = 1.4
-        box(table, Vector3(0, 0.42, 0), Vector3(1.05, 0.12, 0.22), "#aa7952")
-        for x in [-0.46, 0.46]:
-            for z in [-0.06, 0.06]:
-                box(table, Vector3(x, 0.21, z), Vector3(0.10, 0.42, 0.10), "#76513f")
-        pine(stage3d, Vector2(125, 235), 0.85)
-        for gift in gifts:
-            if gift.room == room and not gift.taken:
-                present(gift.pos, ["#d84d5a", "#498b72", "#cfad53"][gift.kind - 1])
-    else:
-        box(stage3d, Vector3(0, 0.025, 0.35), Vector3(4.10, 0.05, 1.80), "#8e7091" if area == 2 else "#76a6ae")
-        var bed = Node3D.new()
-        stage3d.add_child(bed)
-        bed.position = world_pos(Vector2(193, 280))
-        box(bed, Vector3(0, 0.25, 0), Vector3(1.90, 0.35, 1.40), "#604b48")
-        box(bed, Vector3(0, 0.47, 0.05), Vector3(1.70, 0.15, 1.20), "#b09aba" if area == 2 else "#8db8c5")
-        box(bed, Vector3(0, 0.58, -0.39), Vector3(1.55, 0.10, 0.32), "#f7f0df")
-        if bed_messed[room][area - 1]:
-            var blanket = box(bed, Vector3(0.35, 0.60, 0.38), Vector3(0.55, 0.12, 0.35), "#e5d7c4")
-            blanket.rotation.y = 0.5
-        var dresser = Node3D.new()
-        stage3d.add_child(dresser)
-        dresser.position = world_pos(Vector2(800, 267))
-        box(dresser, Vector3(0, 0.42, 0), Vector3(1.4, 0.84, 0.75), "#886351")
-        for i in range(3):
-            var pulled = 0.12 if bedroom_messed[room][area - 1] or (area == 1 and kid_dresser_messed[room]) else 0.0
-            box(dresser, Vector3(0, 0.20 + i * 0.22, 0.39 + pulled), Vector3(1.22, 0.17, 0.10), "#c69a6e")
-            ball(dresser, Vector3(0, 0.20 + i * 0.22, 0.46 + pulled), 0.035, "#f4d285")
+    return world_pos(p) * (BEDROOM_SCALE if room >= 0 and area > 0 else Vector3.ONE)
+
 func _process(delta):
-    super._process(delta)
-    if stage3d == null:
-        return
-    var key = str(room, ":", area, ":", gifts, ":", snowman_down, bench_flipped, lamps_down, table_flipped, couch_messed, tree_messed, pines_shaken, bedroom_messed, bed_messed, kid_dresser_messed)
-    if key != stage_key:
-        rebuild_stage()
-    hero3d.position = display_pos(player)
-    hero3d.rotation.y = atan2(last_dir.x, last_dir.y)
-    hero3d.scale.y = 0.8 if Input.is_key_pressed(KEY_SHIFT) else 1.0
-    hero3d.visible = not car_driving and not boat_riding and not (inv > 0.0 and int(clock * 10.0) % 2 == 0)
-    var moving = Input.is_key_pressed(KEY_W) or Input.is_key_pressed(KEY_A) or Input.is_key_pressed(KEY_S) or Input.is_key_pressed(KEY_D) or Input.is_key_pressed(KEY_UP) or Input.is_key_pressed(KEY_DOWN) or Input.is_key_pressed(KEY_LEFT) or Input.is_key_pressed(KEY_RIGHT)
-    animate_person(hero3d, moving and state == "playing")
-    for i in range(mini(guards.size(), resident_models.size())):
+    weather_time += delta
+    # At low frame rates a dash can otherwise jump a lamp or a gift.
+    var steps := maxi(1, ceili(delta * 60))
+    for step in steps:
+        super._process(delta / steps)
+    var cut := previous_area != Vector2i(room, area) or player.distance_to(previous_player) > 120.0
+    _sync_view(delta, cut)
+
+func _sync_view(delta: float, cut: bool):
+    previous_area = Vector2i(room, area)
+    previous_player = player
+    village.visible = room < 0
+    stage3d.visible = room >= 0
+    if room < 0:
+        _street_view(delta, cut)
+        village.update_view(delta)
+        room_key = ""
+    else:
+        camera.projection = Camera3D.PROJECTION_ORTHOGONAL
+        camera.rotation_degrees = Vector3(-41, 0, 0)
+        lighting.fog_enabled = false
+        sun.light_color = Color("#fff0d9")
+        sun.light_energy = 0.38
+        var key := str(room, area, score, table_flipped[room], couch_messed[room],
+            tree_messed[room], bedroom_messed[room], bed_messed[room], kid_dresser_messed[room])
+        if key != room_key:
+            room_key = key
+            for child in stage3d.get_children():
+                child.free()
+            stage3d.scale = BEDROOM_SCALE if area > 0 else Vector3.ONE
+            interiors.build(self)
+        interiors.update_visibility(self)
+        lighting.ambient_light_color = Color("#ffe4dd")
+        camera.size = 6.6
+        camera_target = Vector3(0, 0.35, 0.24)
+        camera.position = camera_target + camera.basis.z * 13.0
+    var speed := _place(hero3d, player, delta, cut)
+    var facing := -0.12 if state == "intro" else atan2(last_dir.x, last_dir.y)
+    hero3d.rotation.y = facing if cut else lerp_angle(hero3d.rotation.y, facing, 1 - exp(-22 * delta))
+    hero3d.carry(score)
+    hero3d.animate(delta, speed, Input.is_key_pressed(KEY_SHIFT), dash_time > 0, 0, false, false, inv > 0)
+    if state == "intro":
+        hero3d.head.rotation.y += 0.62
+    for i in guards.size():
         var g = guards[i]
         var model = resident_models[i]
         model.visible = g.room == room and g.area == area
-        model.position = display_pos(g.pos)
-        model.rotation.y = PI * 0.5 - g.angle
-        animate_person(model, (g.chasing or (g.idle <= 0.0 and g.alert <= 0.0)) and state == "playing")
-    if car_model != null:
-        car_model.position = world_pos(car_pos)
-        car_model.rotation.y = -car_angle
-        car_model.get_node("Driver").visible = car_driving
-    if boat_model != null:
-        boat_model.position = world_pos(boat_pos)
-        boat_model.rotation.y = -boat_angle
-        boat_model.get_node("Driver").visible = boat_riding
-func animate_person(model: Node3D, moving: bool):
-    var swing = sin(clock * 10.0) * 0.45 if moving else 0.0
-    model.get_node("LeftLeg").rotation.x = swing
-    model.get_node("RightLeg").rotation.x = -swing
-    model.get_node("LeftArm").rotation.x = -swing * 0.6
-    model.get_node("RightArm").rotation.x = swing * 0.6
+        if model.visible:
+            var pace := _place(model, g.pos, delta, cut)
+            model.rotation.y = PI * 0.5 - g.angle
+            model.animate(delta, pace, false, false, g.alert, g.chasing, g.listen > 0, false)
+
+func _street_view(delta: float, cut: bool):
+    camera.projection = Camera3D.PROJECTION_PERSPECTIVE
+    camera.fov = 32
+    sun.light_color = Color("#ffdbb1")
+    sun.light_energy = 0.48
+    lighting.ambient_light_color = Color("#b7b1ff")
+    lighting.background_color = Color("#ffe7ce")
+    lighting.fog_enabled = true
+    if state == "intro":
+        # A live portrait in the street, framed to the left of the title.
+        camera.rotation_degrees = Vector3(-11, 10, 0)
+        camera_target = world_pos(player) + Vector3(0.71, 0.57, 0)
+        camera.position = camera_target + camera.basis.z * 3.10
+        return
+    # Ease back as the taller landmarks come into view.
+    var distance := INF
+    for bell in Village.BELLS:
+        distance = minf(distance, player.distance_to(bell))
+    var vista := 1.0 - smoothstep(125, 535, distance)
+    var aim := world_pos(player) + Vector3(0, 0.80, -1.42 - 0.35 * vista)
+    if cut or not room_key.is_empty() or camera_target.distance_to(aim) > 3:
+        camera_target = aim
+    else:
+        camera_target = camera_target.lerp(aim, 1 - exp(-10 * delta))
+    camera.rotation_degrees = Vector3(-30, 0, 0)
+    camera.position = camera_target + camera.basis.z * (11.9 + 0.90 * vista)
+
+func _place(model: Node3D, at: Vector2, delta: float, cut: bool) -> float:
+    var before := model.position
+    model.position = display_pos(at)
+    if cut or delta == 0 or state != "playing":
+        return 0
+    return before.distance_to(model.position) * 100.0 / delta
+
 func _draw():
-    if viewport3d != null and viewport3d.get_camera_3d() != null:
-        var camera = viewport3d.get_camera_3d()
-        for g in guards:
-            if g.room == room and g.area == area and g.alert > 0.0 and not g.chasing:
-                var point = camera.unproject_position(display_pos(g.pos) + Vector3(0, 1.05, 0))
-                draw_circle(point, 10, Color("#30343d"))
-                draw_arc(point, 8, -PI / 2.0, -PI / 2.0 + TAU * clampf(g.alert / 0.6, 0.0, 1.0), 24, Color("#f4ad53"), 3.0, true)
-    if viewport3d != null and viewport3d.get_camera_3d() != null:
-        var camera = viewport3d.get_camera_3d()
-        for g in guards:
-            if g.room == room and g.area == area and g.listen > 0.0 and not g.chasing:
-                var center = camera.unproject_position(display_pos(g.pos) + Vector3(0, 0.03, 0))
-                draw_arc(center, 22, 0, TAU, 32, Color(0.43, 0.9, 0.82, 0.7), 2.0)
-        for particle in particles:
-            if particle.room == room and particle.get("area", 0) == area:
-                var dot = camera.unproject_position(display_pos(particle.pos) + Vector3(0, 0.65, 0))
-                draw_circle(dot, 3, particle.color)
+    if room < 0:
+        for i in 95:
+            var x := fposmod(i * 237.6 + sin(i + weather_time) * 12 + weather_time * 7, 960)
+            var y := fposmod(i * i * 13.1 + weather_time * (17 + i % 31), 600)
+            draw_circle(Vector2(x, y), 0.7 + i % 3 * 0.65, Color(1, 1, 1, 0.74), true, -1, true)
+    if state == "intro":
+        draw_intro()
+        return
+    for g in guards:
+        if g.room == room and g.area == area:
+            _awareness(g)
+    if inv > 0.0:
+        # Flash the outline at the feet, never the character's visibility.
+        var point := camera.unproject_position(hero3d.position)
+        draw_set_transform(point, 0.0, Vector2(1, 0.50 if room < 0 else 0.66))
+        draw_arc(Vector2.ZERO, 30, 0, TAU, 48, Color("#198d9e"), 6, true)
+        draw_arc(Vector2.ZERO, 30, 0, TAU, 48, Color("#93fff3"), 3 + sin(clock * 15), true)
+        draw_set_transform(Vector2.ZERO)
+    for particle in particles:
+        if particle.room == room and particle.get("area", 0) == area:
+            var dot := camera.unproject_position(display_pos(particle.pos) + Vector3(0, 0.65, 0))
+            draw_circle(dot, 3, particle.color)
     draw_hud()
     var hint = prompt()
-    if message_time > 0.0:
+    if hint == "" and message_time > 0:
         hint = message
-    if hint != "":
-        draw_rect(Rect2(220, 548, 520, 38), Color(0.05, 0.11, 0.16, 0.88))
-        label_at(Vector2(240, 574), hint, 18)
+    if hint != "" and state == "playing":
+        var width = ThemeDB.fallback_font.get_string_size(hint, HORIZONTAL_ALIGNMENT_LEFT, -1, 17).x + 44
+        draw_style_box(panel, Rect2(480 - width/2, 542, width, 42))
+        _center(480, 569, hint, 17)
     if state != "playing":
         draw_overlay()
-func decorate_stage():
-    if room < 0:
-        for i in range(3):
-            var x = (HOUSE_X[i] - 480.0) / 100.0
-            box(stage3d, Vector3(x, 0.006, 0.30), Vector3(0.85, 0.012, 0.65), "#c5d9d7")
-            box(stage3d, Vector3(x + 0.48, 1.73, -1.30), Vector3(0.23, 0.82, 0.23), "#805f53")
-            box(stage3d, Vector3(x + 0.48, 2.16, -1.30), Vector3(0.31, 0.08, 0.31), "#ecf4ed")
-        for x in [-5.5, -4.2, -2.9, -1.6, -0.3, 1.0, 2.3, 3.6, 4.9]:
-            box(stage3d, Vector3(x, 0.26, -3.25), Vector3(0.09, 0.52, 0.09), "#8c6953")
-        box(stage3d, Vector3(0, 0.30, -3.25), Vector3(11.2, 0.08, 0.08), "#a87b5b")
+
+func _awareness(g):
+    var height := 0.81 if g.role == 1 else 1.05
+    var head := camera.unproject_position(display_pos(g.pos) + Vector3.UP * height) + Vector2.UP * 18
+    draw_circle(head, 14, Color("#172542"), true, -1, true)
+    if g.chasing:
+        draw_circle(head, 12, Color("#da3152"), true, -1, true)
+        _center(head.x, head.y + 7, "!", 20)
+    elif g.alert > 0.0:
+        var progress := clampf(g.alert / CHASE_THRESHOLD, 0, 1)
+        draw_circle(head, 10, Color("#536480"), false, 3, true)
+        draw_arc(head, 10, -PI/2, -PI/2 + TAU * progress, 32, Color("#ffb52e"), 4, true)
+    elif g.listen > 0.0:
+        draw_circle(head, 11, Color("#80f6d8"), false, 2, true)
+        _center(head.x, head.y + 6, "?", 17, Color("#80f6d8"))
     else:
-        box(stage3d, Vector3(0, -0.23, 0), Vector3(24, 0.15, 24), "#604b50")
-        for i in range(17):
-            var z = -2.0 + i * 0.30
-            box(stage3d, Vector3(0, 0.005, z), Vector3(9.6, 0.01, 0.015), "#ad815d")
-        box(stage3d, Vector3(0, 0.10, -1.99), Vector3(9.6, 0.20, 0.06), "#604b48")
-        for x in [-4.0, 4.0]:
-            box(stage3d, Vector3(x, 0.85, -2.0), Vector3(0.60, 0.46, 0.06), "#604b48")
-            box(stage3d, Vector3(x, 0.85, -1.95), Vector3(0.48, 0.34, 0.03), "#dfc49d")
-        if area == 0 and not tree_messed[room]:
-            var origin = world_pos(Vector2(125, 235))
-            var colors = ["#f7d76f", "#e7666a", "#85cad2", "#e6bacb"]
-            for level in range(3):
-                var y = 0.48 + level * 0.28
-                var r = 0.38 - level * 0.09
-                for i in range(7):
-                    var a = TAU * (i / 7.0) + level * 0.3
-                    ball(stage3d, origin + Vector3(cos(a) * r, y, sin(a) * r), 0.045, colors[(i + level + room) % colors.size()])
-            ball(stage3d, origin + Vector3(0, 1.57, 0), 0.09, "#f6d663")
-        if area == 1:
-            var toy_spots = [Vector2(680, 420), Vector2(708, 432), Vector2(730, 420)]
-            if bedroom_messed[room][0]:
-                toy_spots = [Vector2(600, 480), Vector2(730, 430), Vector2(790, 470)]
-            for i in range(3):
-                var at = world_pos(toy_spots[i]) + Vector3(0, 0.12, 0)
-                box(stage3d, at, Vector3(0.21, 0.24, 0.21), ["#d66a6d", "#77a9ba", "#eac66d"][i])
+        draw_circle(head, 10, Color("#c5ddf1"), false, 2, true)
+
+func _center(x: float, baseline: float, words: String, size: int, color := Color("#fff3dc")):
+    draw_string(ThemeDB.fallback_font, Vector2(x - 300, baseline), words, HORIZONTAL_ALIGNMENT_CENTER, 600, size, color)
+
+func draw_hud():
+    for i in max_lives:
+        draw_heart(Vector2(20 + i*30, 17), i < lives)
+    _gift_counter()
+    for i in cleared.count(true):
+        _heat_star(Vector2(925 - i*41, 35))
+    if room >= 0:
+        draw_style_box(panel, Rect2(380, 12, 200, 38))
+        _center(480, 37, [HOUSE_NAMES[room], "Kids' Room", "Master Bedroom"][area], 17)
+        return
+    # Switch corners before a patrol or its awareness marker passes under the dial.
+    var left_clear := true
+    var right_clear := true
+    for guard in guards:
+        if guard.room != room:
+            continue
+        var foot := camera.unproject_position(display_pos(guard.pos))
+        if Rect2(-50, 364, 296, 360).has_point(foot):
+            left_clear = false
+        if Rect2(714, 364, 296, 360).has_point(foot):
+            right_clear = false
+    if left_clear or right_clear:
+        draw_set_transform(Vector2(112 if left_clear else 848, 488))
+        _trail_map()
+        draw_set_transform(Vector2.ZERO)
+
+func _gift_counter():
+    var ink := Color("#201933")
+    var gold := Color("#ffdc69")
+    for side in [-1, 1]:
+        var loop := Vector2(32 + side*4, 53)
+        draw_circle(loop, 5, ink, true, -1, true)
+        draw_circle(loop, 3, gold, false, 2, true)
+    draw_rect(Rect2(21, 55, 22, 20), ink)
+    draw_rect(Rect2(23, 57, 18, 16), Color("#e12950"))
+    draw_rect(Rect2(19, 54, 26, 9), ink)
+    draw_rect(Rect2(21, 56, 22, 5), Color("#ff5360"))
+    draw_rect(Rect2(30, 55, 4, 18), gold)
+    var count := "%d / 9" % score
+    draw_string_outline(ThemeDB.fallback_font, Vector2(54, 72), count, HORIZONTAL_ALIGNMENT_LEFT, -1, 21, 6, ink)
+    label_at(Vector2(54, 72), count, 21, Color("#fff6db"))
+
+func _heat_star(center: Vector2):
+    var points := PackedVector2Array()
+    var colors := PackedColorArray()
+    for i in 10:
+        var ray := Vector2.UP.rotated(i * TAU / 10)
+        points.append(center + ray * (17 if i % 2 == 0 else 8.6))
+        colors.append(Color("#fff58d").lerp(Color("#ff8b21"), (ray.y + 1) / 2))
+    draw_polygon(points, colors)
+    points.append(points[0])
+    draw_polyline(points, Color("#3d2030"), 3, true)
+    draw_line(center + Vector2(-3,-4), center + Vector2(-8,-3), Color.WHITE, 2, true)
+
+func _map_point(p: Vector2) -> Vector2:
+    # North stays up. Reserve space for the two labels at the map edges.
+    var point := ((p - Village.BOUNDS.get_center()) * 0.041).limit_length(78)
+    point.y = clampf(point.y, -39, 45)
+    return point
+
+func _compass_face():
+    var brass := Color("#f9cd72")
+    var ink := Color("#16223c")
+    draw_circle(Vector2(0, 3), 98, Color("#16223c61"), true, -1, true)
+    draw_circle(Vector2.ZERO, 97, ink, true, -1, true)
+    draw_circle(Vector2.ZERO, 93, Color("#b3753e"), false, 5, true)
+    draw_arc(Vector2.ZERO, 93, -PI, 0, 64, Color("#ffe3a2"), 5, true)
+    draw_circle(Vector2.ZERO, 91, brass, false, 2, true)
+    draw_circle(Vector2.ZERO, 79, Color("#203956"), true, -1, true)
+    for i in 32:
+        var direction := Vector2.UP.rotated(i * TAU / 32)
+        if i % 8 == 0:
+            var side := direction.orthogonal() * 5
+            var tip := direction * 97
+            var base := direction * 79
+            draw_colored_polygon([base - side, tip, base], Color("#ff5360") if i == 0 else brass)
+            draw_colored_polygon([base, tip, base + side], Color("#b42951") if i == 0 else Color("#bc8545"))
+        else:
+            draw_line(direction * 88, direction * (80 if i % 4 == 0 else 85), brass, 1.5, true)
+    _center(0, -66, "N", 12, Color("#ffdc89"))
+    _center(0, -48, village.district(player), 14)
+    _center(0, 66, "Bells  %d / 3" % bells.count(true), 14, Color("#ffdb86"))
+
+func _trail_map():
+    _compass_face()
+    var ink := Color("#10223d")
+    var mint := Color("#63edd1")
+    for trail in Village.TRAILS:
+        var route := PackedVector2Array()
+        for point in trail:
+            route.append(_map_point(point))
+        draw_polyline(route, Color("#89b7cd"), 2.5, true)
+    for i in 3:
+        var p := _map_point(Vector2(HOUSE_X[i], 205))
+        draw_colored_polygon([p + Vector2(-4,4), p + Vector2(-4,-1), p + Vector2(0,-5),
+            p + Vector2(4,-1), p + Vector2(4,4)], mint if cleared[i] else Color("#fff4d4"))
+        var bell := _map_point(Village.BELLS[i])
+        draw_circle(bell, 6, ink, true, -1, true)
+        draw_circle(bell, 4, mint if bells[i] else Color("#ffce67"), true, -1, true)
+    var exit := _map_point(Village.SLEIGH)
+    draw_circle(exit, 6, ink, true, -1, true)
+    draw_circle(exit, 4.5, Color("#ff5472"), true, -1, true)
+    var here := _map_point(player)
+    var wing := last_dir.orthogonal() * 5
+    draw_circle(here, 7, ink, true, -1, true)
+    draw_colored_polygon([here + last_dir * 7, here - last_dir * 4 + wing,
+        here - last_dir, here - last_dir * 4 - wing], mint)
+
+func draw_intro():
+    var cx := 701.0
+    draw_style_box(panel, Rect2(478, 74, 446, 449))
+    _center(cx, 124, "•   L A N T E R N F O L K   V I L L A G E   •", 15, Color("#9dedcf"))
+    _center(cx+2, 203, "YULE HEIST", 60, Color("#a33737"))
+    _center(cx, 198, "YULE HEIST", 60, Color("#ffdc77"))
+    _center(cx, 239, "Steal 3 presents. Escape at the red sleigh.", 18)
+    _center(cx, 265, "Clear a house for a trick, or risk all 9 gifts.", 17)
+    draw_line(Vector2(518,288), Vector2(884,288), Color("#617283"), 1.5)
+    var controls := [["WASD / Arrows", "Move"], ["Shift", "Sneak"], ["Space", "Dash"],
+        ["E", "Enter, exit or escape"], ["F", "Mischief or ring bell"], ["R", "Restart"], ["Esc / F11", "Fullscreen"]]
+    for i in controls.size():
+        var p := Vector2(524 if i < 4 else 732, 320 + (i%4) * 32)
+        label_at(p, controls[i][0], 14, Color("#ffd57c"))
+        var offset := ThemeDB.fallback_font.get_string_size(controls[i][0], HORIZONTAL_ALIGNMENT_LEFT, -1, 14).x
+        label_at(p + Vector2(offset + 10, 0), controls[i][1], 14)
+    draw_line(Vector2(518,437), Vector2(884,437), Color("#617283"), 1.5)
+    _center(cx, 490 + sin(weather_time * 3) * 2.0, "ENTER    •    Start heist", 24, Color("#ffdc77"))
